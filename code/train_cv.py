@@ -1,0 +1,275 @@
+"""Epoch-based training for revision 2 (patient-level 5-fold CV with a fixed lockbox test set).
+
+Changes from train_2D.py (revision 1), following the reviewers and the supervisors:
+  - epochs instead of 6,000 iterations; LR schedule over the planned number of epochs (warmup + cosine or poly)
+  - early stopping on the validation Dice (patience, minimum number of epochs), best checkpoint kept
+  - validation once per epoch, batched on the GPU (Dice only; HD95 is computed by test_cv.py)
+  - mixed precision (AMP), larger batch, data cached in RAM, flips (+ optional affine) done on the GPU
+  - full log per epoch (history.csv) for every model; resumable across Kaggle sessions (last.pth)
+
+Example (fold 0, ResNet-50 UNet3+ with CBAM and ASPP):
+  python train_cv.py --data_root /kaggle/input/.../npy_dataset --split_csv splits/cv5_lockbox.csv --fold 0 \
+      --arch unet3plus --encoder resnet50 --decoder_attn cbam --aspp 1 --out_dir /kaggle/working/runs/r50_cbam_aspp_f0
+"""
+import argparse
+import json
+import logging
+import math
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from dataloaders.cv_dataset import CVSliceDataset
+from networks.cv_models import build_model
+from utils.losses import DiceLoss
+
+p = argparse.ArgumentParser()
+# data
+p.add_argument('--data_root', required=True)
+p.add_argument('--split_csv', default='splits/cv5_lockbox.csv')
+p.add_argument('--fold', type=int, default=0)
+p.add_argument('--phase', default='all', help="all, or a comma list such as 'C2' (portal venous only)")
+p.add_argument('--cache', type=int, default=1)
+p.add_argument('--workers', type=int, default=4)
+# model
+p.add_argument('--arch', default='unet3plus', help='unet3plus | unet | vanilla_unet')
+p.add_argument('--encoder', default='resnet50', help='resnet50 | efficientnet_b3 | swin_tiny | swinv2_tiny | '
+                                                    'mambavision_t | convnext_tiny')
+p.add_argument('--decoder_attn', default='none', help='none | se | cbam')
+p.add_argument('--aspp', type=int, default=0)
+p.add_argument('--pretrained', type=int, default=1)
+p.add_argument('--num_classes', type=int, default=2)
+# optimisation
+p.add_argument('--epochs', type=int, default=50, help='maximum number of epochs (also the length of the LR schedule)')
+p.add_argument('--min_epochs', type=int, default=10)
+p.add_argument('--patience', type=int, default=12)
+p.add_argument('--batch_size', type=int, default=16)
+p.add_argument('--optimizer', default='adamw', help='adamw | sgd')
+p.add_argument('--lr', type=float, default=3e-4)
+p.add_argument('--weight_decay', type=float, default=1e-4)
+p.add_argument('--warmup_epochs', type=float, default=1.0)
+p.add_argument('--schedule', default='cosine', help='cosine | poly')
+p.add_argument('--amp', type=int, default=1)
+p.add_argument('--aug', default='flip', help='flip (as revision 1) | affine (flips + rotation/scale + intensity)')
+p.add_argument('--select', default='patient_dice', help='validation metric for checkpoint/early stopping: '
+                                                         'patient_dice (mean over patients) | slice_dice')
+p.add_argument('--seed', type=int, default=1337)
+p.add_argument('--data_parallel', type=int, default=1, help='use all visible GPUs (Kaggle 2 x T4)')
+# bookkeeping
+p.add_argument('--out_dir', required=True)
+p.add_argument('--resume', default='auto', help="auto (out_dir/last.pth if present) | path | ''")
+p.add_argument('--time_limit_h', type=float, default=11.4, help='stop cleanly before the Kaggle 12 h limit')
+p.add_argument('--max_iters_per_epoch', type=int, default=0, help='>0: smoke test with a few iterations')
+p.add_argument('--max_val_batches', type=int, default=0, help='>0: smoke test with a few validation batches')
+p.add_argument('--device', default='cuda')
+args = p.parse_args()
+
+T0 = time.time()
+os.makedirs(args.out_dir, exist_ok=True)
+logging.basicConfig(filename=os.path.join(args.out_dir, 'log.txt'), level=logging.INFO, force=True,
+                    format='[%(asctime)s] %(message)s', datefmt='%m-%d %H:%M:%S')
+logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+log = logging.info
+
+random.seed(args.seed)
+np.random.seed(args.seed)
+torch.manual_seed(args.seed)
+torch.cuda.manual_seed_all(args.seed)
+torch.backends.cudnn.benchmark = True
+dev = torch.device(args.device)
+if dev.type != 'cuda':
+    args.amp, args.data_parallel = 0, 0
+
+# ------------------------------------------------------------------ data
+t = time.time()
+db_train = CVSliceDataset(args.data_root, args.split_csv, 'train', args.fold, args.phase, bool(args.cache))
+db_val = CVSliceDataset(args.data_root, args.split_csv, 'val', args.fold, args.phase, bool(args.cache))
+assert not set(db_train.patient) & set(db_val.patient), 'patient overlap between train and val'
+log(f'args {vars(args)}')
+log(f'[TRAIN] {db_train.n_patients} patients, {len(db_train)} slices | [VAL] {db_val.n_patients} patients, '
+    f'{len(db_val)} slices | loaded in {time.time() - t:.0f} s')
+train_loader = DataLoader(db_train, batch_size=args.batch_size, shuffle=True, drop_last=True,
+                          num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
+val_loader = DataLoader(db_val, batch_size=args.batch_size * 2, shuffle=False,
+                        num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
+val_patient = np.array(db_val.patient)
+
+# ------------------------------------------------------------------ model
+model = build_model(args.arch, args.encoder, args.num_classes,
+                    None if args.decoder_attn == 'none' else args.decoder_attn, bool(args.aspp),
+                    bool(args.pretrained)).to(dev)
+n_params = sum(q.numel() for q in model.parameters())
+log(f'model {args.arch}/{args.encoder} attn={args.decoder_attn} aspp={args.aspp}: {n_params / 1e6:.2f} M parameters')
+net = nn.DataParallel(model) if args.data_parallel and torch.cuda.device_count() > 1 else model
+if dev.type == 'cuda':
+    log(f'GPUs used: {torch.cuda.device_count() if net is not model else 1} ({torch.cuda.get_device_name(0)})')
+
+if args.optimizer == 'sgd':
+    opt = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=0.9, weight_decay=args.weight_decay)
+else:
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+scaler = torch.amp.GradScaler(dev.type, enabled=bool(args.amp))
+ce_loss, dice_loss = nn.CrossEntropyLoss(), DiceLoss(args.num_classes)
+
+iters_per_epoch = len(train_loader) if not args.max_iters_per_epoch else min(len(train_loader),
+                                                                              args.max_iters_per_epoch)
+total_iters = args.epochs * iters_per_epoch
+warmup_iters = int(args.warmup_epochs * iters_per_epoch)
+
+
+def lr_at(it):
+    if it < warmup_iters:
+        return args.lr * (it + 1) / warmup_iters
+    r = (it - warmup_iters) / max(1, total_iters - warmup_iters)
+    if args.schedule == 'poly':
+        return args.lr * (1 - r) ** 0.9
+    return args.lr * 0.5 * (1 + math.cos(math.pi * r))
+
+
+def augment(x, y):
+    """x: [B,1,H,W] float, y: [B,H,W] long, on the GPU."""
+    B = x.shape[0]
+    m = torch.rand(B, device=x.device) < 0.5
+    x = torch.where(m[:, None, None, None], x.flip(-1), x)
+    y = torch.where(m[:, None, None], y.flip(-1), y)
+    m = torch.rand(B, device=x.device) < 0.5
+    x = torch.where(m[:, None, None, None], x.flip(-2), x)
+    y = torch.where(m[:, None, None], y.flip(-2), y)
+    if args.aug == 'affine':
+        ang = (torch.rand(B, device=x.device) * 2 - 1) * math.radians(15)
+        sc = 1 + (torch.rand(B, device=x.device) * 2 - 1) * 0.15
+        cos, sin = torch.cos(ang) / sc, torch.sin(ang) / sc
+        theta = torch.stack([torch.stack([cos, -sin, torch.zeros_like(cos)], 1),
+                             torch.stack([sin, cos, torch.zeros_like(cos)], 1)], 1)
+        apply = (torch.rand(B, device=x.device) < 0.5)[:, None, None]
+        eye = torch.eye(2, 3, device=x.device).expand(B, 2, 3)
+        theta = torch.where(apply, theta, eye)
+        grid = F.affine_grid(theta, x.shape, align_corners=False)
+        x = F.grid_sample(x, grid, mode='bilinear', padding_mode='border', align_corners=False)
+        y = F.grid_sample(y[:, None].float(), grid, mode='nearest', padding_mode='zeros',
+                          align_corners=False)[:, 0].long()
+        # intensity: contrast and brightness on the normalised CT values
+        x = x * (1 + (torch.rand(B, 1, 1, 1, device=x.device) * 2 - 1) * 0.1) \
+            + (torch.rand(B, 1, 1, 1, device=x.device) * 2 - 1) * 0.1
+    return x, y
+
+
+@torch.no_grad()
+def validate():
+    net.eval()
+    dice = np.zeros(len(db_val), np.float32)
+    empty = np.zeros(len(db_val), bool)
+    seen = np.zeros(len(db_val), bool)
+    loss_sum, n = 0.0, 0
+    for vb, b in enumerate(val_loader):
+        if args.max_val_batches and vb >= args.max_val_batches:
+            break
+        x, y, idx = b['image'].to(dev, non_blocking=True), b['label'].to(dev, non_blocking=True), b['idx'].numpy()
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=bool(args.amp)):
+            out = net(x)
+        out = out.float()
+        loss_sum += (0.5 * (ce_loss(out, y) + dice_loss(torch.softmax(out, 1), y[:, None]))).item() * len(x)
+        n += len(x)
+        pred = out.argmax(1) == 1
+        gt = y == 1
+        inter = (pred & gt).sum((1, 2)).float()
+        s = pred.sum((1, 2)).float() + gt.sum((1, 2)).float()
+        d = torch.where(s > 0, 2 * inter / s.clamp(min=1), torch.ones_like(s))
+        dice[idx] = d.cpu().numpy()
+        seen[idx] = True
+        empty[idx] = (pred.sum((1, 2)) == 0).cpu().numpy()
+    net.train()
+    dice, empty = dice[seen], empty[seen]  # all slices, except in a smoke test with --max_val_batches
+    patient_dice = pd.Series(dice).groupby(val_patient[seen]).mean().mean()
+    return dict(val_loss=loss_sum / n, val_slice_dice=float(dice.mean()), val_patient_dice=float(patient_dice),
+                val_empty_pct=float(100 * empty.mean()))
+
+
+# ------------------------------------------------------------------ resume
+start_epoch, best, best_epoch, bad, history = 0, -1.0, -1, 0, []
+ckpt_path = os.path.join(args.out_dir, 'last.pth')
+resume = ckpt_path if args.resume == 'auto' and os.path.exists(ckpt_path) else (
+    args.resume if args.resume not in ('auto', '') else '')
+if resume:
+    ck = torch.load(resume, map_location=dev, weights_only=False)
+    model.load_state_dict(ck['model'])
+    opt.load_state_dict(ck['opt'])
+    scaler.load_state_dict(ck['scaler'])
+    start_epoch, best, best_epoch, bad, history = ck['epoch'] + 1, ck['best'], ck['best_epoch'], ck['bad'], ck['history']
+    if 'best_model' in ck and not os.path.exists(os.path.join(args.out_dir, 'best.pth')):
+        torch.save(ck['best_model'], os.path.join(args.out_dir, 'best.pth'))
+    log(f'resumed from {resume} at epoch {start_epoch} (best {best:.4f} at epoch {best_epoch})')
+
+# ------------------------------------------------------------------ train
+status = 'max_epochs'
+epoch_time = None
+for epoch in range(start_epoch, args.epochs):
+    if epoch_time and (time.time() - T0 + 1.15 * epoch_time) / 3600 > args.time_limit_h:
+        status = 'time_limit'
+        # keep the best weights inside last.pth: a new Kaggle session starts with an empty output folder
+        ck = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+        ck['best_model'] = torch.load(os.path.join(args.out_dir, 'best.pth'), map_location='cpu')
+        torch.save(ck, ckpt_path)
+        log(f'stopping before epoch {epoch}: time limit ({args.time_limit_h} h). Resume in a new session with '
+            f'--resume <previous out_dir>/last.pth')
+        break
+    te = time.time()
+    net.train()
+    tl, tn = 0.0, 0
+    for k, b in enumerate(train_loader):
+        if k >= iters_per_epoch:
+            break
+        it = epoch * iters_per_epoch + k
+        for g in opt.param_groups:
+            g['lr'] = lr_at(it)
+        x, y = b['image'].to(dev, non_blocking=True), b['label'].to(dev, non_blocking=True)
+        x, y = augment(x, y)
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=bool(args.amp)):
+            out = net(x)
+        out = out.float()
+        loss = 0.5 * (ce_loss(out, y) + dice_loss(torch.softmax(out, 1), y[:, None]))
+        opt.zero_grad(set_to_none=True)
+        scaler.scale(loss).backward()
+        scaler.step(opt)
+        scaler.update()
+        tl += loss.item()
+        tn += 1
+    train_time = time.time() - te
+    v = validate()
+    epoch_time = time.time() - te
+    score = v['val_patient_dice'] if args.select == 'patient_dice' else v['val_slice_dice']
+    improved = score > best
+    if improved:
+        best, best_epoch, bad = score, epoch, 0
+        torch.save(model.state_dict(), os.path.join(args.out_dir, 'best.pth'))
+    else:
+        bad += 1
+    row = dict(epoch=epoch, lr=opt.param_groups[0]['lr'], train_loss=tl / max(tn, 1), **v,
+               train_min=train_time / 60, epoch_min=epoch_time / 60, best=improved)
+    history.append(row)
+    pd.DataFrame(history).to_csv(os.path.join(args.out_dir, 'history.csv'), index=False)
+    log(f"epoch {epoch:3d} lr {row['lr']:.2e} train_loss {row['train_loss']:.4f} val_loss {v['val_loss']:.4f} "
+        f"val_dice slice {v['val_slice_dice']:.4f} patient {v['val_patient_dice']:.4f} empty {v['val_empty_pct']:.1f}% "
+        f"| {epoch_time / 60:.1f} min{' *best*' if improved else ''}")
+    torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), scaler=scaler.state_dict(), epoch=epoch,
+                    best=best, best_epoch=best_epoch, bad=bad, history=history, args=vars(args)), ckpt_path)
+    if epoch + 1 >= args.min_epochs and bad >= args.patience:
+        status = 'early_stopping'
+        log(f'early stopping at epoch {epoch}: no improvement for {bad} epochs')
+        break
+
+summary = dict(status=status, best_epoch=best_epoch, best_val=best, select=args.select,
+               epochs_run=len(history), params_M=n_params / 1e6, hours=(time.time() - T0) / 3600,
+               iters_per_epoch=iters_per_epoch, train_slices=len(db_train), val_slices=len(db_val), args=vars(args))
+json.dump(summary, open(os.path.join(args.out_dir, 'summary.json'), 'w'), indent=1)
+log(f'{status}: best {args.select} {best:.4f} at epoch {best_epoch}')
+if status != 'time_limit' and os.path.exists(ckpt_path):
+    os.remove(ckpt_path)  # only best.pth is kept once training has finished (saves Kaggle output space)
