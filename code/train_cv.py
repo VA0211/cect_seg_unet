@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from dataloaders.cv_dataset import CVSliceDataset
+import networks.cv_models as cvm
 from networks.cv_models import build_model
 from utils.losses import DiceLoss
 
@@ -48,9 +49,9 @@ p.add_argument('--aspp', type=int, default=0)
 p.add_argument('--pretrained', type=int, default=1)
 p.add_argument('--num_classes', type=int, default=2)
 # optimisation
-p.add_argument('--epochs', type=int, default=50, help='maximum number of epochs (also the length of the LR schedule)')
-p.add_argument('--min_epochs', type=int, default=10)
-p.add_argument('--patience', type=int, default=12)
+p.add_argument('--epochs', type=int, default=24, help='maximum number of epochs (also the length of the LR schedule)')
+p.add_argument('--min_epochs', type=int, default=8)
+p.add_argument('--patience', type=int, default=6)
 p.add_argument('--batch_size', type=int, default=16)
 p.add_argument('--optimizer', default='adamw', help='adamw | sgd')
 p.add_argument('--lr', type=float, default=3e-4)
@@ -58,7 +59,7 @@ p.add_argument('--weight_decay', type=float, default=1e-4)
 p.add_argument('--warmup_epochs', type=float, default=1.0)
 p.add_argument('--schedule', default='cosine', help='cosine | poly')
 p.add_argument('--amp', type=int, default=1)
-p.add_argument('--aug', default='flip', help='flip (as revision 1) | affine (flips + rotation/scale + intensity)')
+p.add_argument('--aug', default='affine', help='flip (as revision 1) | affine (flips + rotation/scale + intensity)')
 p.add_argument('--select', default='patient_dice', help='validation metric for checkpoint/early stopping: '
                                                          'patient_dice (mean over patients) | slice_dice')
 p.add_argument('--seed', type=int, default=1337)
@@ -67,12 +68,19 @@ p.add_argument('--data_parallel', type=int, default=1, help='use all visible GPU
 p.add_argument('--out_dir', required=True)
 p.add_argument('--resume', default='auto', help="auto (out_dir/last.pth if present) | path | ''")
 p.add_argument('--time_limit_h', type=float, default=11.4, help='stop cleanly before the Kaggle 12 h limit')
+p.add_argument('--samples_per_epoch', type=int, default=8000,
+               help='>0: an epoch is this many randomly drawn training slices (new draw every epoch), so that\n'
+                    'validation, checkpointing and early stopping happen more often; 0 = all training slices')
+p.add_argument('--val_stride', type=int, default=4, help='validate on every k-th validation slice (k=1: all)')
+p.add_argument('--channels_last', type=int, default=1)
+p.add_argument('--up_fp32', type=int, default=0, help='1: bilinear upsampling in float32 (faster backward on T4)')
 p.add_argument('--max_iters_per_epoch', type=int, default=0, help='>0: smoke test with a few iterations')
 p.add_argument('--max_val_batches', type=int, default=0, help='>0: smoke test with a few validation batches')
 p.add_argument('--device', default='cuda')
 args = p.parse_args()
 
 T0 = time.time()
+cvm.UPSAMPLE_FP32 = bool(args.up_fp32)
 os.makedirs(args.out_dir, exist_ok=True)
 logging.basicConfig(filename=os.path.join(args.out_dir, 'log.txt'), level=logging.INFO, force=True,
                     format='[%(asctime)s] %(message)s', datefmt='%m-%d %H:%M:%S')
@@ -96,9 +104,22 @@ assert not set(db_train.patient) & set(db_val.patient), 'patient overlap between
 log(f'args {vars(args)}')
 log(f'[TRAIN] {db_train.n_patients} patients, {len(db_train)} slices | [VAL] {db_val.n_patients} patients, '
     f'{len(db_val)} slices | loaded in {time.time() - t:.0f} s')
-train_loader = DataLoader(db_train, batch_size=args.batch_size, shuffle=True, drop_last=True,
+class EpochSampler(torch.utils.data.Sampler):
+    """A new random draw of n training slices (without replacement) at every epoch."""
+    def __init__(self, n_total, n):
+        self.n_total, self.n = n_total, min(n, n_total) if n else n_total
+
+    def __iter__(self):
+        return iter(torch.randperm(self.n_total)[:self.n].tolist())
+
+    def __len__(self):
+        return self.n
+
+
+train_loader = DataLoader(db_train, batch_size=args.batch_size, sampler=EpochSampler(len(db_train), args.samples_per_epoch),
+                          drop_last=True,
                           num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
-val_loader = DataLoader(db_val, batch_size=args.batch_size * 2, shuffle=False,
+val_loader = DataLoader(torch.utils.data.Subset(db_val, range(0, len(db_val), args.val_stride)), batch_size=args.batch_size * 2, shuffle=False,
                         num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
 val_patient = np.array(db_val.patient)
 
@@ -106,6 +127,8 @@ val_patient = np.array(db_val.patient)
 model = build_model(args.arch, args.encoder, args.num_classes,
                     None if args.decoder_attn == 'none' else args.decoder_attn, bool(args.aspp),
                     bool(args.pretrained)).to(dev)
+MF = torch.channels_last if args.channels_last and dev.type == 'cuda' else torch.contiguous_format
+model = model.to(memory_format=MF)
 n_params = sum(q.numel() for q in model.parameters())
 log(f'model {args.arch}/{args.encoder} attn={args.decoder_attn} aspp={args.aspp}: {n_params / 1e6:.2f} M parameters')
 net = nn.DataParallel(model) if args.data_parallel and torch.cuda.device_count() > 1 else model
@@ -173,6 +196,7 @@ def validate():
         if args.max_val_batches and vb >= args.max_val_batches:
             break
         x, y, idx = b['image'].to(dev, non_blocking=True), b['label'].to(dev, non_blocking=True), b['idx'].numpy()
+        x = x.contiguous(memory_format=MF)
         with torch.autocast(dev.type, dtype=torch.float16, enabled=bool(args.amp)):
             out = net(x)
         out = out.float()
@@ -232,6 +256,7 @@ for epoch in range(start_epoch, args.epochs):
             g['lr'] = lr_at(it)
         x, y = b['image'].to(dev, non_blocking=True), b['label'].to(dev, non_blocking=True)
         x, y = augment(x, y)
+        x = x.contiguous(memory_format=MF)
         with torch.autocast(dev.type, dtype=torch.float16, enabled=bool(args.amp)):
             out = net(x)
         out = out.float()

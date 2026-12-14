@@ -15,6 +15,26 @@ import torch.nn.functional as F
 
 from networks.unet3plus import ConvBlock, ASPP
 
+# Speed options (set by train_cv.py / bench_speed.py). The bilinear upsampling backward uses atomic adds that are
+# very slow in float16 on T4 GPUs; UPSAMPLE_FP32 runs the upsampling in float32 (same result up to rounding).
+UPSAMPLE_FP32 = False
+
+
+def up(x, size):
+    if UPSAMPLE_FP32 and x.dtype != torch.float32:
+        return F.interpolate(x.float(), size=size, mode='bilinear', align_corners=False).to(x.dtype)
+    return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
+
+
+def down(x, size):
+    """Max pooling to `size`; identical to adaptive_max_pool2d when the sizes divide, but a faster kernel."""
+    h, w = x.shape[2:]
+    if h % size[0] == 0 and w % size[1] == 0:
+        k = (h // size[0], w // size[1])
+        return F.max_pool2d(x, k, k)
+    return F.adaptive_max_pool2d(x, size)
+
+
 # name -> (timm model name, extra kwargs). All encoders take a 1-channel input: timm sums the pretrained RGB
 # filters of the first layer (the same as repeating the grey image three times).
 TIMM_ENCODERS = {
@@ -106,16 +126,16 @@ class UNet3PlusHead(nn.Module):
             parts = []
             for j in range(1, L + 1):
                 if j < i:
-                    x = F.adaptive_max_pool2d(e[j], size)
+                    x = down(e[j], size)
                 elif j == i:
                     x = e[i]
                 else:
                     src = d[j] if j < L else e[L]
-                    x = F.interpolate(src, size=size, mode='bilinear', align_corners=False)
+                    x = up(src, size)
                 parts.append(self.branch[f'{i}_{j}'](x))
             d[i] = self.fuse[str(i)](torch.cat(parts, 1))
         out = self.out_conv(d[1])
-        return F.interpolate(out, size=out_size, mode='bilinear', align_corners=False)
+        return up(out, out_size)
 
 
 class UNetHead(nn.Module):
@@ -137,10 +157,10 @@ class UNetHead(nn.Module):
         x = feats[-1]
         for k, blk in enumerate(self.blocks):
             skip = feats[len(feats) - 2 - k]
-            x = F.interpolate(x, size=skip.shape[2:], mode='bilinear', align_corners=False)
+            x = up(x, skip.shape[2:])
             x = blk(torch.cat([x, skip], 1))
         out = self.out_conv(x)
-        return F.interpolate(out, size=out_size, mode='bilinear', align_corners=False)
+        return up(out, out_size)
 
 
 class EncoderDecoder(nn.Module):
