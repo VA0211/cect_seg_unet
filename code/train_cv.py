@@ -64,6 +64,9 @@ p.add_argument('--select', default='patient_dice', help='validation metric for c
                                                          'patient_dice (mean over patients) | slice_dice')
 p.add_argument('--seed', type=int, default=1337)
 p.add_argument('--data_parallel', type=int, default=1, help='use all visible GPUs (Kaggle 2 x T4)')
+p.add_argument('--bn_groups', type=int, default=2,
+               help='on one GPU, run each training batch in this many parts so that BatchNorm sees the same number of '
+                    'slices as on Kaggle (2 x T4 with DataParallel: 8 slices per GPU)')
 # bookkeeping
 p.add_argument('--out_dir', required=True)
 p.add_argument('--resume', default='auto', help="auto (out_dir/last.pth if present) | path | ''")
@@ -131,9 +134,38 @@ MF = torch.channels_last if args.channels_last and dev.type == 'cuda' else torch
 model = model.to(memory_format=MF)
 n_params = sum(q.numel() for q in model.parameters())
 log(f'model {args.arch}/{args.encoder} attn={args.decoder_attn} aspp={args.aspp}: {n_params / 1e6:.2f} M parameters')
-net = nn.DataParallel(model) if args.data_parallel and torch.cuda.device_count() > 1 else model
+
+
+class SplitBatch(nn.Module):
+    """One-GPU equivalent of DataParallel over n GPUs for BatchNorm: every part of the batch is normalised with its
+    own statistics, and only the first part updates the running statistics (DataParallel keeps those of GPU 0)."""
+    def __init__(self, module, n):
+        super().__init__()
+        self.module, self.n = module, n
+        self.bns = [m for m in module.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+
+    def forward(self, x):
+        if not self.training or self.n < 2:
+            return self.module(x)
+        parts = x.chunk(self.n)
+        out = [self.module(parts[0])]
+        momentum = [m.momentum for m in self.bns]
+        for m in self.bns:
+            m.momentum = 0.0
+        try:
+            out += [self.module(q) for q in parts[1:]]
+        finally:
+            for m, v in zip(self.bns, momentum):
+                m.momentum = v
+        return torch.cat(out)
+
+
+n_gpu = torch.cuda.device_count() if dev.type == 'cuda' and args.data_parallel else 1
+assert n_gpu <= 2, 'more than 2 GPUs visible: use run_queue.py, or set CUDA_VISIBLE_DEVICES to a single GPU'
+net = nn.DataParallel(model) if n_gpu > 1 else SplitBatch(model, args.bn_groups)
 if dev.type == 'cuda':
-    log(f'GPUs used: {torch.cuda.device_count() if net is not model else 1} ({torch.cuda.get_device_name(0)})')
+    log(f'GPUs used: {n_gpu} ({torch.cuda.get_device_name(0)}), BatchNorm groups per batch: '
+        f'{n_gpu if n_gpu > 1 else args.bn_groups} | torch {torch.__version__}')
 
 if args.optimizer == 'sgd':
     opt = torch.optim.SGD(model.parameters(), lr=args.lr, momentum=0.9, weight_decay=args.weight_decay)
@@ -230,6 +262,8 @@ if resume:
     start_epoch, best, best_epoch, bad, history = ck['epoch'] + 1, ck['best'], ck['best_epoch'], ck['bad'], ck['history']
     if 'best_model' in ck and not os.path.exists(os.path.join(args.out_dir, 'best.pth')):
         torch.save(ck['best_model'], os.path.join(args.out_dir, 'best.pth'))
+    torch.manual_seed(args.seed + start_epoch)  # do not repeat the random draws of the first epochs
+    torch.cuda.manual_seed_all(args.seed + start_epoch)
     log(f'resumed from {resume} at epoch {start_epoch} (best {best:.4f} at epoch {best_epoch})')
 
 # ------------------------------------------------------------------ train

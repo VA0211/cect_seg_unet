@@ -83,7 +83,7 @@ def slice_metrics(a):
 
 
 def evaluate(pred, name):
-    with Pool(max(1, os.cpu_count() - 1)) as pool:
+    with Pool(min(16, max(1, os.cpu_count() - 1))) as pool:
         rows = pool.map(slice_metrics, zip(pred, gt), chunksize=64)
     df = pd.DataFrame(rows)
     df.insert(0, 'file', db.files)
