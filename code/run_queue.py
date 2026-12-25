@@ -33,6 +33,9 @@ RUNS = {
     'r50_cbam_aspp': '--arch unet3plus --encoder resnet50 --decoder_attn cbam --aspp 1',
     'r50_C2': '--arch unet3plus --encoder resnet50 --phase C2',
     'r50_cbam_aspp_C2': '--arch unet3plus --encoder resnet50 --decoder_attn cbam --aspp 1 --phase C2',
+    # ablation: 30% tumour-free liver slices in every epoch (needs --neg_root)
+    'r50_neg': '--arch unet3plus --encoder resnet50 --neg_frac 0.3',
+    'r50_cbam_aspp_neg': '--arch unet3plus --encoder resnet50 --decoder_attn cbam --aspp 1 --neg_frac 0.3',
 }
 
 
@@ -80,6 +83,7 @@ def main():
     p.add_argument('--data_root', required=True)
     p.add_argument('--runs_dir', required=True)
     p.add_argument('--jobs', nargs='+', required=True, help='e.g. r50:1-4 r50_se:0,2')
+    p.add_argument('--neg_root', default='', help='folder of the tumour-free slices, for the *_neg runs')
     p.add_argument('--gpus', default='0', help='comma list; one job at a time on each GPU')
     p.add_argument('--all_gpus_per_job', action='store_true', help='Kaggle: each job uses all GPUs of --gpus')
     p.add_argument('--session_h', type=float, default=0, help='>0: stop training this many hours after the start')
@@ -126,6 +130,8 @@ def main():
         logfile = os.path.join(out, f'train_{tag}.txt')
         if not trained(out):
             extra = ['--time_limit_h', f'{hours_left():.3f}']
+            if a.neg_root:
+                extra += ['--neg_root', os.path.abspath(os.path.expanduser(a.neg_root))]
             if a.smoke:
                 extra += ['--cache', '0', '--epochs', '1', '--min_epochs', '1', '--max_iters_per_epoch', '5',
                           '--max_val_batches', '3']

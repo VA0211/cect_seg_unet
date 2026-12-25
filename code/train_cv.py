@@ -27,7 +27,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from dataloaders.cv_dataset import CVSliceDataset
+from dataloaders.cv_dataset import CVSliceDataset, WithNegatives
 import networks.cv_models as cvm
 from networks.cv_models import build_model
 from utils.losses import DiceLoss
@@ -39,6 +39,8 @@ p.add_argument('--split_csv', default='splits/cv5_lockbox.csv')
 p.add_argument('--fold', type=int, default=0)
 p.add_argument('--phase', default='all', help="all, or a comma list such as 'C2' (portal venous only)")
 p.add_argument('--cache', type=int, default=1)
+p.add_argument('--neg_frac', type=float, default=0.0, help='share of tumour-free liver slices in every epoch (ablation)')
+p.add_argument('--neg_root', default='', help='folder with neg_images.npy and neg_index.csv (needed if neg_frac > 0)')
 p.add_argument('--workers', type=int, default=4)
 # model
 p.add_argument('--arch', default='unet3plus', help='unet3plus | unet | vanilla_unet')
@@ -107,6 +109,30 @@ assert not set(db_train.patient) & set(db_val.patient), 'patient overlap between
 log(f'args {vars(args)}')
 log(f'[TRAIN] {db_train.n_patients} patients, {len(db_train)} slices | [VAL] {db_val.n_patients} patients, '
     f'{len(db_val)} slices | loaded in {time.time() - t:.0f} s')
+db_neg_val = None
+if args.neg_frac > 0:
+    assert 0 < args.neg_frac < 1 and args.neg_root and args.samples_per_epoch, 'neg_frac needs neg_root and samples_per_epoch'
+    db_train = WithNegatives(db_train, args.neg_root, args.phase)
+    db_neg_val = WithNegatives(db_val, args.neg_root, args.phase)
+    assert not set(db_train.patient) & set(db_val.patient) and not set(db_neg_val.patient) & set(db_train.base.patient)
+    log(f'[NEGATIVES] train {db_train.n_neg}, val {db_neg_val.n_neg} tumour-free slices, {args.neg_frac:.0%} of every epoch')
+
+
+class MixedSampler(torch.utils.data.Sampler):
+    """A new draw at every epoch: n slices in total, a fixed share of them tumour-free."""
+    def __init__(self, n_pos, n_neg, n, frac):
+        self.n_pos, self.n_neg, self.k_neg = n_pos, n_neg, round(n * frac)
+        self.k_pos = n - self.k_neg
+        assert self.k_neg <= n_neg and self.k_pos <= n_pos, 'not enough slices for one epoch'
+
+    def __iter__(self):
+        i = torch.cat([torch.randperm(self.n_pos)[:self.k_pos], self.n_pos + torch.randperm(self.n_neg)[:self.k_neg]])
+        return iter(i[torch.randperm(len(i))].tolist())
+
+    def __len__(self):
+        return self.k_pos + self.k_neg
+
+
 class EpochSampler(torch.utils.data.Sampler):
     """A new random draw of n training slices (without replacement) at every epoch."""
     def __init__(self, n_total, n):
@@ -119,7 +145,9 @@ class EpochSampler(torch.utils.data.Sampler):
         return self.n
 
 
-train_loader = DataLoader(db_train, batch_size=args.batch_size, sampler=EpochSampler(len(db_train), args.samples_per_epoch),
+sampler = (MixedSampler(db_train.n_pos, db_train.n_neg, args.samples_per_epoch, args.neg_frac) if args.neg_frac > 0
+           else EpochSampler(len(db_train), args.samples_per_epoch))
+train_loader = DataLoader(db_train, batch_size=args.batch_size, sampler=sampler,
                           drop_last=True,
                           num_workers=args.workers, pin_memory=True, persistent_workers=args.workers > 0)
 val_loader = DataLoader(torch.utils.data.Subset(db_val, range(0, len(db_val), args.val_stride)), batch_size=args.batch_size * 2, shuffle=False,
@@ -249,6 +277,21 @@ def validate():
                 val_empty_pct=float(100 * empty.mean()))
 
 
+@torch.no_grad()
+def negative_fp_rate():
+    """Share of the tumour-free validation slices that get a prediction (logged only, not used for selection)."""
+    net.eval()
+    x = db_neg_val.images[::args.val_stride]
+    hit = 0
+    for i in range(0, len(x), args.batch_size * 2):
+        b = torch.from_numpy(x[i:i + args.batch_size * 2].astype(np.float32))[:, None].to(dev).contiguous(memory_format=MF)
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=bool(args.amp)):
+            out = net(b)
+        hit += (out.argmax(1) == 1).flatten(1).any(1).sum().item()
+    net.train()
+    return 100 * hit / max(len(x), 1)
+
+
 # ------------------------------------------------------------------ resume
 start_epoch, best, best_epoch, bad, history = 0, -1.0, -1, 0, []
 ckpt_path = os.path.join(args.out_dir, 'last.pth')
@@ -303,6 +346,8 @@ for epoch in range(start_epoch, args.epochs):
         tn += 1
     train_time = time.time() - te
     v = validate()
+    if db_neg_val is not None:
+        v['val_neg_fp_pct'] = negative_fp_rate()
     epoch_time = time.time() - te
     score = v['val_patient_dice'] if args.select == 'patient_dice' else v['val_slice_dice']
     improved = score > best
@@ -317,6 +362,7 @@ for epoch in range(start_epoch, args.epochs):
     pd.DataFrame(history).to_csv(os.path.join(args.out_dir, 'history.csv'), index=False)
     log(f"epoch {epoch:3d} lr {row['lr']:.2e} train_loss {row['train_loss']:.4f} val_loss {v['val_loss']:.4f} "
         f"val_dice slice {v['val_slice_dice']:.4f} patient {v['val_patient_dice']:.4f} empty {v['val_empty_pct']:.1f}% "
+        + (f"neg FP {v['val_neg_fp_pct']:.1f}% " if db_neg_val is not None else '') +
         f"| {epoch_time / 60:.1f} min{' *best*' if improved else ''}")
     torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), scaler=scaler.state_dict(), epoch=epoch,
                     best=best, best_epoch=best_epoch, bad=bad, history=history, args=vars(args)), ckpt_path)

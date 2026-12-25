@@ -66,3 +66,30 @@ class CVSliceDataset(Dataset):
         return {'image': torch.from_numpy(img.astype(np.float32))[None],
                 'label': torch.from_numpy(msk.astype(np.int64)),
                 'idx': i}
+
+
+class WithNegatives(Dataset):
+    """Tumour slices of `base` followed by tumour-free liver slices of the same patients (revision 2 ablation).
+
+    neg_root holds neg_images.npy (N x 256 x 256, float16, same preprocessing) and neg_index.csv (patient_id, phase, z),
+    made by the Kaggle notebook cect_r2_negatives.ipynb from the 222 dev patients only."""
+    def __init__(self, base, neg_root, phase=None):
+        self.base = base
+        ix = pd.read_csv(os.path.join(neg_root, 'neg_index.csv'))
+        x = np.load(os.path.join(neg_root, 'neg_images.npy'), mmap_mode='r')
+        assert len(ix) == len(x), 'neg_index.csv and neg_images.npy do not match'
+        keep = ix.patient_id.isin(set(base.patient))
+        if phase not in (None, '', 'all'):
+            keep &= ix.phase.isin(phase.split(','))
+        rows = np.where(keep.values)[0]
+        self.images, self.patient = np.array(x[rows]), ix.patient_id.values[rows].tolist()
+        self.n_pos, self.n_neg = len(base), len(rows)
+        self.empty = torch.zeros(self.images.shape[1:], dtype=torch.int64)
+
+    def __len__(self):
+        return self.n_pos + self.n_neg
+
+    def __getitem__(self, i):
+        if i < self.n_pos:
+            return self.base[i]
+        return {'image': torch.from_numpy(self.images[i - self.n_pos].astype(np.float32))[None], 'label': self.empty, 'idx': i}
